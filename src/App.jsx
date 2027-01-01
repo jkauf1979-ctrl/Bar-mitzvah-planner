@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useRef } from "react";
+import { Api, login } from "./api";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CONSTANTS
@@ -10,7 +11,7 @@ const EVENTS = [
   { id: "brunch",  name: "Sunday Brunch",        date: "Nov 7, 2027",  icon: "🥂", shortName: "Brunch" },
 ];
 const MEAL_OPTIONS = ["Chicken", "Fish", "Vegetarian", "Kids Meal"];
-const BAR_MITZVAH_DATE = new Date("2027-11-06");
+const BAR_MITZVAH_DAY = [2027, 10, 6]; // months count from 0, so 10 = November
 const ACCOMMODATION_OPTIONS = ["Not needed (local)", "Hotel – arranged", "Hotel – self arranged", "Staying with family", "Other"];
 const EXPENSE_CATEGORIES = ["Venue", "Catering", "Music / DJ", "Photography", "Flowers / Decor", "Invitations", "Clothing", "Rabbi / Cantor", "Transportation", "Hotel / Accommodation", "Other"];
 const TABS = ["Dashboard", "Families & Guests", "Seating", "Costs", "Vendors", "Gifts", "Run of Show", "Bar Mitzvah", "Timeline"];
@@ -45,134 +46,11 @@ const RSVP_STYLE = {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// AIRTABLE API
-// ─────────────────────────────────────────────────────────────────────────────
-class AT {
-  constructor(token, baseId) { this.t=token; this.b=baseId; }
-  h() { return { "Authorization":`Bearer ${this.t}`, "Content-Type":"application/json" }; }
-  async listBases() { const r=await fetch("https://api.airtable.com/v0/meta/bases",{headers:this.h()}); if(!r.ok)throw new Error("Invalid token"); return r.json(); }
-  async createBase(name,wsId) { const r=await fetch("https://api.airtable.com/v0/meta/bases",{method:"POST",headers:this.h(),body:JSON.stringify({name,workspaceId:wsId,tables:[{name:"Config",fields:[{name:"Key",type:"singleLineText"}]}]})}); if(!r.ok){const e=await r.json();throw new Error(e.error?.message||"Create base failed");} return r.json(); }
-  async getTables() { const r=await fetch(`https://api.airtable.com/v0/meta/bases/${this.b}/tables`,{headers:this.h()}); if(!r.ok)throw new Error("Schema read failed"); return r.json(); }
-  async createTable(name,fields) { await new Promise(r=>setTimeout(r,250)); const r=await fetch(`https://api.airtable.com/v0/meta/bases/${this.b}/tables`,{method:"POST",headers:this.h(),body:JSON.stringify({name,fields})}); if(!r.ok){const e=await r.json();throw new Error(e.error?.message||`Table ${name} failed`);} return r.json(); }
-  async all(table,formula="") { let records=[],offset=""; do { let url=`https://api.airtable.com/v0/${this.b}/${encodeURIComponent(table)}?pageSize=100`; if(formula)url+=`&filterByFormula=${encodeURIComponent(formula)}`; if(offset)url+=`&offset=${offset}`; const r=await fetch(url,{headers:this.h()}); if(!r.ok)throw new Error(`Fetch ${table} failed`); const d=await r.json(); records=[...records,...(d.records||[])]; offset=d.offset||""; } while(offset); return records; }
-  async create(table,fields) { const r=await fetch(`https://api.airtable.com/v0/${this.b}/${encodeURIComponent(table)}`,{method:"POST",headers:this.h(),body:JSON.stringify({fields})}); if(!r.ok){const e=await r.json();throw new Error(e.error?.message||"Create failed");} return r.json(); }
-  async update(table,id,fields) { const r=await fetch(`https://api.airtable.com/v0/${this.b}/${encodeURIComponent(table)}/${id}`,{method:"PATCH",headers:this.h(),body:JSON.stringify({fields})}); if(!r.ok){const e=await r.json();throw new Error(e.error?.message||"Update failed");} return r.json(); }
-  async del(table,id) { const r=await fetch(`https://api.airtable.com/v0/${this.b}/${encodeURIComponent(table)}/${id}`,{method:"DELETE",headers:this.h()}); if(!r.ok)throw new Error("Delete failed"); }
-  async getConfig(key) { const recs=await this.all("Config",`{Key}="${key}"`); return recs.length?JSON.parse(recs[0].fields.Value||"null"):null; }
-  async setConfig(key,val) { const recs=await this.all("Config",`{Key}="${key}"`); const v=JSON.stringify(val); if(recs.length)await this.update("Config",recs[0].id,{Key:key,Value:v}); else await this.create("Config",{Key:key,Value:v}); }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// SCHEMA SETUP
-// ─────────────────────────────────────────────────────────────────────────────
-const SCHEMA = [
-  { name:"Config", fields:[{name:"Key",type:"singleLineText"},{name:"Value",type:"multilineText"}] },
-  { name:"Families", fields:[
-    {name:"LID",type:"singleLineText"},{name:"Name",type:"singleLineText"},
-    {name:"Address",type:"singleLineText"},{name:"City",type:"singleLineText"},
-    {name:"Table",type:"singleLineText"},{name:"Accommodation",type:"singleLineText"},
-    {name:"AccomNotes",type:"singleLineText"},{name:"Notes",type:"multilineText"},
-    {name:"SaveTheDateSent",type:"checkbox",options:{icon:"check",color:"greenBright"}},
-    {name:"InviteSent",type:"checkbox",options:{icon:"check",color:"blueBright"}},
-    {name:"Hotel",type:"singleLineText"},{name:"RoomNumber",type:"singleLineText"},
-    {name:"CheckIn",type:"singleLineText"},{name:"CheckOut",type:"singleLineText"},
-    {name:"NeedsRide",type:"checkbox",options:{icon:"check",color:"yellowBright"}},
-    {name:"RideFrom",type:"singleLineText"},{name:"RideTo",type:"singleLineText"},
-    ...EVENTS.flatMap(e=>[
-      {name:`Invited_${e.id}`,type:"checkbox",options:{icon:"check",color:"greenBright"}},
-      {name:`RSVP_${e.id}`,type:"singleLineText"},
-    ])
-  ]},
-  { name:"Members", fields:[
-    {name:"LID",type:"singleLineText"},{name:"FamLID",type:"singleLineText"},
-    {name:"FamName",type:"singleLineText"},{name:"Name",type:"singleLineText"},
-    {name:"Type",type:"singleLineText"},{name:"Meal",type:"singleLineText"},
-  ]},
-  { name:"Expenses", fields:[
-    {name:"LID",type:"singleLineText"},{name:"Description",type:"singleLineText"},
-    {name:"Category",type:"singleLineText"},{name:"Amount",type:"number",options:{precision:2}},
-  ]},
-  { name:"CateringPrices", fields:[
-    {name:"Key",type:"singleLineText"},{name:"Price",type:"number",options:{precision:2}},
-  ]},
-  { name:"Vendors", fields:[
-    {name:"LID",type:"singleLineText"},{name:"Name",type:"singleLineText"},
-    {name:"Category",type:"singleLineText"},{name:"Contact",type:"singleLineText"},
-    {name:"Phone",type:"singleLineText"},{name:"Email",type:"singleLineText"},
-    {name:"Status",type:"singleLineText"},{name:"Notes",type:"multilineText"},
-  ]},
-  { name:"Gifts", fields:[
-    {name:"LID",type:"singleLineText"},{name:"GiverID",type:"singleLineText"},
-    {name:"GiverLabel",type:"singleLineText"},{name:"Description",type:"singleLineText"},
-    {name:"Amount",type:"number",options:{precision:2}},
-    {name:"ThankYou",type:"checkbox",options:{icon:"check",color:"greenBright"}},
-    {name:"Notes",type:"singleLineText"},
-  ]},
-  { name:"RunOfShow", fields:[
-    {name:"LID",type:"singleLineText"},{name:"EventID",type:"singleLineText"},
-    {name:"Time",type:"singleLineText"},{name:"Item",type:"singleLineText"},
-    {name:"Notes",type:"singleLineText"},{name:"Order",type:"number",options:{precision:0}},
-  ]},
-  { name:"Aliyot", fields:[
-    {name:"LID",type:"singleLineText"},{name:"Order",type:"number",options:{precision:0}},
-    {name:"Name",type:"singleLineText"},{name:"AliyahName",type:"singleLineText"},
-    {name:"Section",type:"singleLineText"},{name:"Notes",type:"singleLineText"},
-    {name:"Relationship",type:"singleLineText"},
-  ]},
-  { name:"Tasks", fields:[
-    {name:"LID",type:"singleLineText"},{name:"Task",type:"singleLineText"},
-    {name:"Due",type:"singleLineText"},{name:"Done",type:"checkbox",options:{icon:"check",color:"greenBright"}},
-    {name:"Order",type:"number",options:{precision:0}},
-  ]},
-  { name:"Hotels", fields:[
-    {name:"LID",type:"singleLineText"},{name:"Name",type:"singleLineText"},
-    {name:"Address",type:"singleLineText"},{name:"Phone",type:"singleLineText"},
-    {name:"BlockSize",type:"number",options:{precision:0}},{name:"BlockUsed",type:"number",options:{precision:0}},
-    {name:"Notes",type:"singleLineText"},
-  ]},
-  { name:"TorahInfo", fields:[
-    {name:"Key",type:"singleLineText"},{name:"Value",type:"multilineText"},
-  ]},
-];
-
-const DEFAULT_TASKS = [
-  "Book venue","Choose caterer","Book DJ / band","Book photographer",
-  "Send save-the-dates","Order invitations","Send invitations",
-  "Torah portion prep begins","Finalise guest list & seating","Final fittings"
-].map((t,i)=>({ task:t, due:["Jan 2026","Mar 2026","Apr 2026","Apr 2026","Jun 2026","Aug 2026","Sep 2026","Jan 2027","Sep 2027","Oct 2027"][i], done:false, order:i }));
-
-async function setupSchema(api, setProgress) {
-  const { tables } = await api.getTables();
-  const existing = tables.map(t=>t.name);
-  for (const s of SCHEMA) {
-    if (!existing.includes(s.name)) {
-      setProgress(`Creating ${s.name} table…`);
-      await api.createTable(s.name, s.fields);
-    }
-  }
-  // Seed tasks
-  const taskRecs = await api.all("Tasks");
-  if (taskRecs.length===0) {
-    setProgress("Seeding default tasks…");
-    for (const t of DEFAULT_TASKS) {
-      await api.create("Tasks", { LID:uid(), Task:t.task, Due:t.due, Done:false, Order:t.order });
-      await new Promise(r=>setTimeout(r,80));
-    }
-  }
-  // Seed catering prices
-  const cpRecs = await api.all("CateringPrices");
-  if (cpRecs.length===0) {
-    const defaults = ["Chicken","Fish","Vegetarian","Kids Meal","friday_perhead","service_perhead","brunch_perhead"];
-    for (const k of defaults) {
-      await api.create("CateringPrices", { Key:k, Price:0 });
-      await new Promise(r=>setTimeout(r,80));
-    }
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // LOAD ALL DATA
 // ─────────────────────────────────────────────────────────────────────────────
+// If a key has more than one row (an old bug created these), the newest row wins.
+const byNewest = recs => [...recs].sort((a,b)=>(a.createdTime||"").localeCompare(b.createdTime||""));
+
 async function loadAll(api) {
   const [famRecs,memRecs,expRecs,cpRecs,vendRecs,giftRecs,rosRecs,alRecs,taskRecs,hotelRecs,torahRecs] = await Promise.all([
     api.all("Families"), api.all("Members"), api.all("Expenses"),
@@ -203,7 +81,7 @@ async function loadAll(api) {
   const expenses = expRecs.map(r=>({ _id:r.id, id:r.fields.LID||r.id, description:r.fields.Description||"", category:r.fields.Category||"", amount:r.fields.Amount||0 }));
 
   const cateringPrices = {};
-  cpRecs.forEach(r=>{ cateringPrices[r.fields.Key] = { _id:r.id, price:r.fields.Price||0 }; });
+  byNewest(cpRecs).forEach(r=>{ cateringPrices[r.fields.Key] = { price:r.fields.Price||0 }; api.ids.set(`CateringPrices#${r.fields.Key}`, r.id); });
 
   const vendors = vendRecs.map(r=>({ _id:r.id, id:r.fields.LID||r.id, name:r.fields.Name||"", category:r.fields.Category||"", contact:r.fields.Contact||"", phone:r.fields.Phone||"", email:r.fields.Email||"", status:r.fields.Status||"researching", notes:r.fields.Notes||"" }));
 
@@ -218,65 +96,48 @@ async function loadAll(api) {
   const hotels = hotelRecs.map(r=>({ _id:r.id, id:r.fields.LID||r.id, name:r.fields.Name||"", address:r.fields.Address||"", phone:r.fields.Phone||"", blockSize:r.fields.BlockSize||0, blockUsed:r.fields.BlockUsed||0, notes:r.fields.Notes||"" }));
 
   const torah = {};
-  torahRecs.forEach(r=>{ torah[r.fields.Key] = { _id:r.id, value:r.fields.Value||"" }; });
+  byNewest(torahRecs).forEach(r=>{ torah[r.fields.Key] = { value:r.fields.Value||"" }; api.ids.set(`TorahInfo#${r.fields.Key}`, r.id); });
 
   return { families, expenses, cateringPrices, vendors, gifts, runOfShow, aliyot, tasks, hotels, torah };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SETUP SCREEN
+// SIGN IN + SAVE STATUS
 // ─────────────────────────────────────────────────────────────────────────────
-function SetupScreen({ onConnect }) {
-  const [token, setToken] = useState(localStorage.getItem("bm_token")||"");
-  const [step, setStep] = useState("form");
-  const [progress, setProgress] = useState("");
+function Login({ onDone, overlay }) {
+  const [passcode, setPasscode] = useState("");
   const [error, setError] = useState("");
-
-  const BASE_ID = "appwKdOAuyH3bpsXN";
-
-  const connect = async () => {
-    if (!token.trim()) return;
-    setError(""); setStep("loading"); setProgress("Connecting to Airtable…");
-    try {
-      const api = new AT(token.trim(), BASE_ID);
-      setProgress("Setting up tables…");
-      await setupSchema(api, setProgress);
-      localStorage.setItem("bm_token", token.trim());
-      localStorage.setItem("bm_baseId", BASE_ID);
-      setProgress("All done! Loading your planner…");
-      setTimeout(()=>onConnect(token.trim(), BASE_ID), 800);
-    } catch(e) {
-      setError(e.message); setStep("form");
-    }
+  const [busy, setBusy] = useState(false);
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!passcode.trim() || busy) return;
+    setBusy(true); setError("");
+    try { await login(passcode); onDone(); } catch(err) { setError(err.message); setBusy(false); }
   };
-
   return (
-    <div style={{ minHeight:"100vh", background:`linear-gradient(150deg, ${NAVY} 0%, #2e4a8a 100%)`, display:"flex", alignItems:"center", justifyContent:"center", padding:20 }}>
-      <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;600;700&family=DM+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
-      <div style={{ background:"#fff", borderRadius:24, padding:"44px 48px", maxWidth:520, width:"100%", boxShadow:"0 32px 80px rgba(0,0,0,.35)" }}>
-        <div style={{ textAlign:"center", marginBottom:36 }}>
-          <div style={{ fontSize:52, marginBottom:12 }}>✡️</div>
-          <h1 style={{ fontFamily:F, fontSize:32, color:NAVY, margin:"0 0 8px", fontWeight:600 }}>Bar Mitzvah Planner</h1>
-          <p style={{ color:"#6b7280", fontFamily:FB, fontSize:14, margin:0 }}>Connect your Airtable to get started</p>
-        </div>
-        {step==="form" && <>
-          <div style={{ background:"#f0f4ff", border:"1px solid #c7d7fd", borderRadius:12, padding:"14px 16px", marginBottom:24, fontSize:13, color:"#374151", lineHeight:1.7, fontFamily:FB }}>
-            Go to <a href="https://airtable.com/create/tokens" target="_blank" rel="noreferrer" style={{ color:NAVY, fontWeight:600 }}>airtable.com/create/tokens</a> and create a token with scopes: <code style={{ background:"#e8edf5", padding:"1px 5px", borderRadius:4, fontSize:12 }}>data.records:read</code> <code style={{ background:"#e8edf5", padding:"1px 5px", borderRadius:4, fontSize:12 }}>data.records:write</code> <code style={{ background:"#e8edf5", padding:"1px 5px", borderRadius:4, fontSize:12 }}>schema.bases:read</code> <code style={{ background:"#e8edf5", padding:"1px 5px", borderRadius:4, fontSize:12 }}>schema.bases:write</code>
-            <br /><br />Under <strong>Access</strong>, click <strong>Add a base</strong> and select <strong>Bar Mitzvah 2027</strong>.
-          </div>
-          <div style={lS}>Airtable API Token</div>
-          <input type="password" placeholder="pat_xxxxxxxxxxxxxxxxxx" value={token} onChange={e=>setToken(e.target.value)} onKeyDown={e=>e.key==="Enter"&&connect()} style={{ ...iS(), marginBottom:16, fontSize:14 }} />
-          {error && <div style={{ background:"#fef2f2", border:"1px solid #fecaca", borderRadius:8, padding:"10px 14px", fontSize:13, color:"#dc2626", marginBottom:16, fontFamily:FB }}>{error}</div>}
-          <button onClick={connect} style={{ ...btn("primary"), width:"100%", padding:"14px", fontSize:15, fontFamily:F, fontWeight:600 }}>Connect & Set Up Airtable →</button>
-        </>}
-        {step==="loading" && (
-          <div style={{ textAlign:"center", padding:"20px 0" }}>
-            <div style={{ fontSize:40, marginBottom:16 }}>⚙️</div>
-            <div style={{ fontFamily:F, color:NAVY, fontSize:20, marginBottom:8 }}>Setting up your planner…</div>
-            <div style={{ color:"#6b7280", fontFamily:FB, fontSize:14 }}>{progress}</div>
-          </div>
-        )}
-      </div>
+    <div style={{ position:"fixed", inset:0, zIndex:50, background:overlay?"rgba(26,39,68,.85)":`linear-gradient(150deg, ${NAVY} 0%, #2e4a8a 100%)`, display:"flex", alignItems:"center", justifyContent:"center", padding:20 }}>
+      <form onSubmit={submit} style={{ background:"#fff", borderRadius:24, padding:"36px 32px", maxWidth:400, width:"100%", textAlign:"center" }}>
+        <div style={{ fontSize:44, marginBottom:8 }}>✡️</div>
+        <h1 style={{ fontFamily:F, fontSize:28, color:NAVY, margin:"0 0 6px", fontWeight:600 }}>Bar Mitzvah Planner</h1>
+        <p style={{ color:"#6b7280", fontFamily:FB, fontSize:14, margin:"0 0 20px" }}>{overlay?"Please sign in again. Nothing you typed has been lost.":"Enter the family passcode"}</p>
+        <input type="password" aria-label="Passcode" autoComplete="current-password" autoFocus value={passcode} onChange={e=>setPasscode(e.target.value)} style={iS({ fontSize:16, marginBottom:12 })} />
+        {error && <div role="alert" style={{ color:"#dc2626", fontSize:13, fontFamily:FB, marginBottom:12 }}>{error}</div>}
+        <button type="submit" disabled={busy} style={btn("primary",{ width:"100%", padding:13, opacity:busy?.7:1 })}>{busy?"Checking…":"Open planner"}</button>
+      </form>
+    </div>
+  );
+}
+
+function SaveStatus({ sync, onRetry, onDiscard }) {
+  if (!sync.failed && !sync.pending && !sync.waiting) return null;
+  const bad = sync.failed > 0;
+  return (
+    <div role="status" style={{ position:"fixed", left:12, right:12, bottom:16, margin:"0 auto", width:"fit-content", maxWidth:"calc(100vw - 24px)", zIndex:40, background:bad?"#fef2f2":"#fff", color:bad?"#b91c1c":"#6b7280", border:`1px solid ${bad?"#fecaca":BORDER}`, borderRadius:12, padding:"10px 16px", fontFamily:FB, fontSize:13, boxShadow:"0 6px 24px rgba(26,39,68,.18)", display:"flex", alignItems:"center", gap:10, flexWrap:"wrap" }}>
+      {bad ? <>
+        <span><strong>{sync.failed} change{sync.failed!==1?"s":""} not saved.</strong> {sync.error}</span>
+        <button onClick={onRetry} style={btn("primary",{ padding:"6px 14px" })}>Try again</button>
+        <button onClick={onDiscard} style={btn("ghost",{ padding:"6px 14px" })}>Discard</button>
+      </> : sync.waiting ? "Airtable is busy. Trying again in about 30 seconds…" : "Saving…"}
     </div>
   );
 }
@@ -284,8 +145,13 @@ function SetupScreen({ onConnect }) {
 // ─────────────────────────────────────────────────────────────────────────────
 // COUNTDOWN
 // ─────────────────────────────────────────────────────────────────────────────
+// Whole calendar days in the viewer's own time zone.
+function daysUntil([y,m,d]) {
+  const now = new Date();
+  return Math.max(0, Math.round((Date.UTC(y,m,d) - Date.UTC(now.getFullYear(),now.getMonth(),now.getDate())) / 86400000));
+}
 function Countdown() {
-  const days = Math.max(0, Math.floor((BAR_MITZVAH_DATE - new Date()) / 86400000));
+  const days = daysUntil(BAR_MITZVAH_DAY);
   return (
     <div style={{ display:"flex", gap:14, justifyContent:"center", flexWrap:"wrap" }}>
       {[{l:"Days",v:days},{l:"Weeks",v:Math.floor(days/7)},{l:"Months",v:Math.floor(days/30)}].map(({l,v})=>(
@@ -296,6 +162,13 @@ function Countdown() {
       ))}
     </div>
   );
+}
+
+// Only takes the item off the screen once Airtable confirms it's gone.
+async function removeRecord(api, table, rec, label, setList) {
+  if (!window.confirm(`Remove ${label}?`)) return;
+  try { await api.del(table, rec._id); setList(prev=>prev.filter(x=>x.id!==rec.id)); }
+  catch(e) { alert(`Couldn't remove ${label}: ${e.message}`); }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -383,6 +256,7 @@ function FamiliesTab({ families, setFamilies, api }) {
   const [form, setForm] = useState(emptyFam());
   const [search, setSearch] = useState("");
   const [newMemberInputs, setNewMemberInputs] = useState({});
+  const [adding, setAdding] = useState(false);
   const [saving, setSaving] = useState(false);
 
   function emptyFam() {
@@ -406,94 +280,97 @@ function FamiliesTab({ families, setFamilies, api }) {
     RSVP_party:(f.rsvps||{}).party||"", RSVP_brunch:(f.rsvps||{}).brunch||"",
   });
 
+  const patchFam = (id, fn) => setFamilies(prev=>prev.map(f=>f.id===id?fn(f):f));
+
   const saveFamily = async () => {
     if (!form.name.trim()) return;
     setSaving(true);
+    // Progress is recorded as it happens, so pressing save again after a failure never creates duplicates.
+    const members = (form.members||[]).filter(m=>m._id||m.name.trim()).map(m=>({...m}));
+    let lid = editId, famRecId = families.find(f=>f.id===editId)?._id;
     try {
-      if (editId) {
-        const fam = families.find(f=>f.id===editId);
-        if (fam?._id) {
-          await api.update("Families", fam._id, famToFields(form));
-          // sync members
-          const oldMembers = fam.members||[];
-          const newMembers = form.members||[];
-          for (const om of oldMembers) {
-            if (!newMembers.find(m=>m.id===om.id) && om._id) await api.del("Members", om._id);
-          }
-          for (const nm of newMembers) {
-            const existing = oldMembers.find(m=>m.id===nm.id);
-            const mf = { Name:nm.name, Type:nm.type||"adult", Meal:nm.meal||"", FamLID:editId, FamName:form.name, LID:nm.id };
-            if (existing?._id) await api.update("Members", existing._id, mf);
-            else await api.create("Members", mf);
-            await new Promise(r=>setTimeout(r,80));
-          }
-        }
-        setFamilies(families.map(f=>f.id===editId?{...f,...form,id:editId,_id:f._id}:f));
+      if (lid) {
+        await api.update("Families", famRecId, famToFields(form));
       } else {
-        const lid = uid();
-        const rec = await api.create("Families", { ...famToFields(form), LID:lid });
-        const newFam = { ...form, id:lid, _id:rec.id, members:[] };
-        for (const m of form.members||[]) {
-          const mr = await api.create("Members", { Name:m.name, Type:m.type||"adult", Meal:m.meal||"", FamLID:lid, FamName:form.name, LID:m.id });
-          newFam.members.push({ ...m, _id:mr.id });
-          await new Promise(r=>setTimeout(r,80));
-        }
-        setFamilies([...families, newFam]);
+        const newLid = uid();
+        famRecId = (await api.create("Families", { ...famToFields(form), LID:newLid })).id;
+        lid = newLid;
+        setFamilies(prev=>[...prev, { ...form, id:lid, _id:famRecId, members:[] }]);
       }
+      const old = families.find(f=>f.id===lid)?.members||[];
+      for (const om of old) {
+        if (om._id && !members.some(m=>m.id===om.id)) {
+          await api.del("Members", om._id);
+          patchFam(lid, f=>({...f,members:f.members.filter(m=>m.id!==om.id)}));
+        }
+      }
+      for (const m of members) {
+        const mf = { Name:m.name, Type:m.type||"adult", Meal:m.meal||"", FamLID:lid, FamName:form.name, LID:m.id };
+        const was = old.find(o=>o.id===m.id);
+        const fam = families.find(f=>f.id===lid);
+        if (!m._id) m._id = (await api.create("Members", mf)).id;
+        else if (!was || !fam || fam.name!==form.name || was.name!==m.name || was.type!==m.type || was.meal!==m.meal) await api.update("Members", m._id, mf);
+      }
+      patchFam(lid, f=>({...f,...form,id:lid,_id:famRecId,members}));
       setShowForm(false); setEditId(null); setForm(emptyFam());
-    } catch(e) { alert("Error saving: "+e.message); }
+    } catch(e) {
+      if (lid) {
+        setEditId(lid); setForm({...form,members});
+        const made = members.filter(m=>m._id);
+        patchFam(lid, f=>({...f,members:[...f.members,...made.filter(m=>!f.members.some(x=>x.id===m.id))]}));
+      }
+      alert("Not fully saved: "+e.message+"\n\nYour entries are still in the form. Press the button to try again.");
+    }
     setSaving(false);
   };
 
   const deleteFam = async (fam) => {
     if (!window.confirm(`Remove ${fam.name}?`)) return;
-    for (const m of fam.members||[]) { if(m._id) { await api.del("Members",m._id); await new Promise(r=>setTimeout(r,80)); }}
-    if (fam._id) await api.del("Families", fam._id);
-    setFamilies(families.filter(f=>f.id!==fam.id));
-  };
-
-  const quickUpdate = async (fam, fields) => {
-    setFamilies(families.map(f=>f.id===fam.id?{...f,...fields}:f));
-    const atFields = {};
-    if ("rsvps" in fields) {
-      const r={...fam.rsvps,...fields.rsvps};
-      atFields.RSVP_friday=r.friday||""; atFields.RSVP_service=r.service||"";
-      atFields.RSVP_party=r.party||""; atFields.RSVP_brunch=r.brunch||"";
-    }
-    if ("invited" in fields) {
-      const inv={...fam.invited,...fields.invited};
-      atFields.Invited_friday=!!inv.friday; atFields.Invited_service=!!inv.service;
-      atFields.Invited_party=!!inv.party; atFields.Invited_brunch=!!inv.brunch;
-    }
-    if ("saveTheDateSent" in fields) atFields.SaveTheDateSent=!!fields.saveTheDateSent;
-    if ("inviteSent" in fields) atFields.InviteSent=!!fields.inviteSent;
-    if (fam._id && Object.keys(atFields).length) {
-      try { await api.update("Families", fam._id, atFields); } catch(e) { console.error(e); }
-    }
-  };
-
-  const addMember = async (famId, name) => {
-    if (!name.trim()) return;
-    const fam = families.find(f=>f.id===famId);
-    if (!fam) return;
-    const lid = uid();
     try {
-      const rec = await api.create("Members", { Name:name.trim(), Type:"adult", Meal:"", FamLID:famId, FamName:fam.name, LID:lid });
-      const mem = { _id:rec.id, id:lid, name:name.trim(), type:"adult", meal:"" };
-      setFamilies(families.map(f=>f.id===famId?{...f,members:[...(f.members||[]),mem]}:f));
-    } catch(e) { alert("Error: "+e.message); }
+      for (const m of fam.members||[]) {
+        if (m._id) await api.del("Members",m._id);
+        patchFam(fam.id, f=>({...f,members:f.members.filter(x=>x.id!==m.id)}));
+      }
+      await api.del("Families", fam._id);
+      setFamilies(prev=>prev.filter(f=>f.id!==fam.id));
+    } catch(e) { alert(`Couldn't finish removing ${fam.name}: ${e.message}`); }
   };
 
-  const updateMember = async (famId, mem, field, val) => {
-    setFamilies(families.map(f=>f.id===famId?{...f,members:(f.members||[]).map(m=>m.id===mem.id?{...m,[field]:val}:m)}:f));
-    if (mem._id) {
-      try { await api.update("Members", mem._id, { [field==="type"?"Type":field==="meal"?"Meal":"Name"]:val }); } catch(e) {}
-    }
+  const quickUpdate = (fam, fields) => {
+    patchFam(fam.id, f=>({...f,...fields}));
+    const at = {};
+    if ("saveTheDateSent" in fields) at.SaveTheDateSent=!!fields.saveTheDateSent;
+    if ("inviteSent" in fields) at.InviteSent=!!fields.inviteSent;
+    api.save("Families", fam._id, at);
+  };
+  const setInvited = (fam, ev, on) => { patchFam(fam.id, f=>({...f,invited:{...f.invited,[ev]:on}})); api.save("Families", fam._id, { [`Invited_${ev}`]:on }); };
+  const setRsvp = (fam, ev, val) => { patchFam(fam.id, f=>({...f,rsvps:{...f.rsvps,[ev]:val}})); api.save("Families", fam._id, { [`RSVP_${ev}`]:val }); };
+
+  const addMember = async (famId) => {
+    const name = (newMemberInputs[famId]||"").trim();
+    const fam = families.find(f=>f.id===famId);
+    if (!name || !fam || adding) return;
+    const lid = uid();
+    setAdding(true);
+    try {
+      const rec = await api.create("Members", { Name:name, Type:"adult", Meal:"", FamLID:famId, FamName:fam.name, LID:lid });
+      patchFam(famId, f=>({...f,members:[...(f.members||[]),{ _id:rec.id, id:lid, name, type:"adult", meal:"" }]}));
+      setNewMemberInputs(prev=>({...prev,[famId]:""}));
+    } catch(e) { alert(`Couldn't add ${name}: ${e.message}`); }
+    setAdding(false);
+  };
+
+  const updateMember = (famId, mem, field, val) => {
+    patchFam(famId, f=>({...f,members:f.members.map(m=>m.id===mem.id?{...m,[field]:val}:m)}));
+    api.save("Members", mem._id, { [{type:"Type",meal:"Meal",name:"Name"}[field]]:val });
   };
 
   const deleteMember = async (famId, mem) => {
-    setFamilies(families.map(f=>f.id===famId?{...f,members:(f.members||[]).filter(m=>m.id!==mem.id)}:f));
-    if (mem._id) { try { await api.del("Members", mem._id); } catch(e) {} }
+    if (!window.confirm(`Remove ${mem.name||"this person"}?`)) return;
+    try {
+      await api.del("Members", mem._id);
+      patchFam(famId, f=>({...f,members:f.members.filter(m=>m.id!==mem.id)}));
+    } catch(e) { alert(`Couldn't remove ${mem.name}: ${e.message}`); }
   };
 
   const filtered = families.filter(f=>
@@ -613,7 +490,7 @@ function FamiliesTab({ families, setFamilies, api }) {
 
       <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
         {filtered.map(fam=>{
-          const isOpen = expanded===fam.id;
+          const isOpen = expanded===fam.id && !(showForm && editId===fam.id); // one editor at a time
           const members = fam.members||[];
           const mealsDone = members.filter(m=>m.meal).length;
           const invitedCount = EVENTS.filter(e=>(fam.invited||{})[e.id]).length;
@@ -696,11 +573,11 @@ function FamiliesTab({ families, setFamilies, api }) {
                           <div key={ev.id} style={{ background:"#f9fafb", borderRadius:10, padding:"8px 12px", border:`1px solid ${BORDER}`, minWidth:140 }}>
                             <div style={{ fontFamily:FB, fontSize:12, fontWeight:600, color:NAVY, marginBottom:6 }}>{ev.icon} {ev.name}</div>
                             <label style={{ display:"flex", alignItems:"center", gap:6, fontSize:12, fontFamily:FB, marginBottom:invited?6:0, cursor:"pointer" }}>
-                              <input type="checkbox" checked={invited} onChange={e=>quickUpdate(fam,{invited:{...(fam.invited||{}),[ev.id]:e.target.checked}})} />
+                              <input type="checkbox" checked={invited} onChange={e=>setInvited(fam,ev.id,e.target.checked)} />
                               Invited
                             </label>
                             {invited && (
-                              <select value={r} onChange={e=>quickUpdate(fam,{rsvps:{...(fam.rsvps||{}),[ev.id]:e.target.value}})} style={{ ...iS({ width:"100%", padding:"4px 8px", fontSize:12 }) }}>
+                              <select value={r} onChange={e=>setRsvp(fam,ev.id,e.target.value)} style={{ ...iS({ width:"100%", padding:"4px 8px", fontSize:12 }) }}>
                                 <option value="">RSVP —</option>
                                 <option value="yes">Yes ✓</option>
                                 <option value="no">No ✗</option>
@@ -739,9 +616,9 @@ function FamiliesTab({ families, setFamilies, api }) {
                     <div style={{ display:"flex", gap:8 }}>
                       <input placeholder="Add member name, press Enter…" value={newMemberInputs[fam.id]||""}
                         onChange={e=>setNewMemberInputs({...newMemberInputs,[fam.id]:e.target.value})}
-                        onKeyDown={e=>{if(e.key==="Enter"){addMember(fam.id,newMemberInputs[fam.id]||"");setNewMemberInputs({...newMemberInputs,[fam.id]:""}); }}}
+                        onKeyDown={e=>{if(e.key==="Enter")addMember(fam.id);}}
                         style={{ ...iS({ flex:1, fontSize:13 }) }} />
-                      <button onClick={()=>{addMember(fam.id,newMemberInputs[fam.id]||"");setNewMemberInputs({...newMemberInputs,[fam.id]:""}); }} style={btn("primary",{ whiteSpace:"nowrap" })}>+ Add</button>
+                      <button onClick={()=>addMember(fam.id)} disabled={adding} style={btn("primary",{ whiteSpace:"nowrap" })}>+ Add</button>
                     </div>
                   </div>
 
@@ -829,12 +706,10 @@ function CostsTab({ families, expenses, setExpenses, cateringPrices, setCatering
   const [editId, setEditId] = useState(null);
   const [saving, setSaving] = useState(false);
 
-  const updateCateringPrice = async (key, price) => {
-    const cp = cateringPrices[key];
-    setCateringPrices({ ...cateringPrices, [key]: { ...(cp||{}), price:Number(price||0) } });
-    if (cp?._id) {
-      try { await api.update("CateringPrices", cp._id, { Price:Number(price||0) }); } catch(e) { console.error(e); }
-    }
+  const updateCateringPrice = (key, value) => {
+    const price = Number(value||0);
+    setCateringPrices(prev=>({ ...prev, [key]:{ price } }));
+    api.saveKeyed("CateringPrices", key, { Price:price });
   };
 
   // Calculate catering
@@ -863,20 +738,18 @@ function CostsTab({ families, expenses, setExpenses, cateringPrices, setCatering
       if (editId) {
         const exp = expenses.find(e=>e.id===editId);
         if (exp?._id) await api.update("Expenses", exp._id, { Description:form.description, Category:form.category, Amount:Number(form.amount||0) });
-        setExpenses(expenses.map(e=>e.id===editId?{...e,...form,amount:Number(form.amount||0)}:e));
+        setExpenses(prev=>prev.map(e=>e.id===editId?{...e,...form,amount:Number(form.amount||0)}:e));
       } else {
         const lid = uid();
         const rec = await api.create("Expenses", { LID:lid, Description:form.description, Category:form.category, Amount:Number(form.amount||0) });
-        setExpenses([...expenses, { _id:rec.id, id:lid, description:form.description, category:form.category, amount:Number(form.amount||0) }]);
+        setExpenses(prev=>[...prev, { _id:rec.id, id:lid, description:form.description, category:form.category, amount:Number(form.amount||0) }]);
       }
-    } catch(e) { alert("Error: "+e.message); }
-    setSaving(false); setForm({ description:"", category:"", amount:"" }); setShowForm(false); setEditId(null);
+      setForm({ description:"", category:"", amount:"" }); setShowForm(false); setEditId(null);
+    } catch(e) { alert("Not saved: "+e.message+"\n\nYour entries are still in the form."); }
+    setSaving(false);
   };
 
-  const delExpense = async (exp) => {
-    setExpenses(expenses.filter(e=>e.id!==exp.id));
-    if (exp._id) { try { await api.del("Expenses", exp._id); } catch(e) {} }
-  };
+  const delExpense = (exp) => removeRecord(api, "Expenses", exp, exp.description, setExpenses);
 
   return (
     <div>
@@ -945,7 +818,7 @@ function CostsTab({ families, expenses, setExpenses, cateringPrices, setCatering
         </div>
         {showForm && (
           <div style={{ background:"#f9faf8", borderRadius:12, padding:16, marginBottom:16, border:`1px solid ${BORDER}` }}>
-            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr 1fr auto", gap:10, alignItems:"end" }}>
+            <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))", gap:10, alignItems:"end" }}>
               <div><div style={lS}>Description</div><input value={form.description} onChange={e=>setForm({...form,description:e.target.value})} style={iS()} /></div>
               <div><div style={lS}>Category</div>
                 <select value={form.category} onChange={e=>setForm({...form,category:e.target.value})} style={iS()}>
@@ -1004,20 +877,18 @@ function VendorsTab({ vendors, setVendors, api }) {
       if (editId) {
         const v=vendors.find(x=>x.id===editId);
         if(v?._id) await api.update("Vendors",v._id,fields);
-        setVendors(vendors.map(x=>x.id===editId?{...x,...form}:x));
+        setVendors(prev=>prev.map(x=>x.id===editId?{...x,...form}:x));
       } else {
         const lid=uid();
         const rec=await api.create("Vendors",{...fields,LID:lid});
-        setVendors([...vendors,{...form,_id:rec.id,id:lid}]);
+        setVendors(prev=>[...prev,{...form,_id:rec.id,id:lid}]);
       }
-    } catch(e){alert("Error: "+e.message);}
-    setSaving(false); setForm(emptyV()); setShowForm(false); setEditId(null);
+      setForm(emptyV()); setShowForm(false); setEditId(null);
+    } catch(e) { alert("Not saved: "+e.message+"\n\nYour entries are still in the form."); }
+    setSaving(false);
   };
 
-  const del = async (v) => {
-    setVendors(vendors.filter(x=>x.id!==v.id));
-    if(v._id){try{await api.del("Vendors",v._id);}catch(e){}}
-  };
+  const del = (v) => removeRecord(api, "Vendors", v, v.name, setVendors);
 
   // Day-of contact sheet
   const booked = vendors.filter(v=>v.status==="booked");
@@ -1128,25 +999,23 @@ function GiftsTab({ gifts, setGifts, families, api }) {
       if (editId) {
         const g=gifts.find(x=>x.id===editId);
         if(g?._id) await api.update("Gifts",g._id,fields);
-        setGifts(gifts.map(x=>x.id===editId?{...x,...form,giverLabel:getLabel(form.giverId),amount:Number(form.amount||0)}:x));
+        setGifts(prev=>prev.map(x=>x.id===editId?{...x,...form,giverLabel:getLabel(form.giverId),amount:Number(form.amount||0)}:x));
       } else {
         const lid=uid();
         const rec=await api.create("Gifts",{...fields,LID:lid});
-        setGifts([...gifts,{...form,_id:rec.id,id:lid,giverLabel:getLabel(form.giverId),amount:Number(form.amount||0)}]);
+        setGifts(prev=>[...prev,{...form,_id:rec.id,id:lid,giverLabel:getLabel(form.giverId),amount:Number(form.amount||0)}]);
       }
-    } catch(e){alert("Error: "+e.message);}
-    setSaving(false); setForm(emptyG()); setShowForm(false); setEditId(null);
+      setForm(emptyG()); setShowForm(false); setEditId(null);
+    } catch(e) { alert("Not saved: "+e.message+"\n\nYour entries are still in the form."); }
+    setSaving(false);
   };
 
-  const toggleThanks = async (g) => {
-    setGifts(gifts.map(x=>x.id===g.id?{...x,thankyou:!x.thankyou}:x));
-    if(g._id){try{await api.update("Gifts",g._id,{ThankYou:!g.thankyou});}catch(e){}}
+  const toggleThanks = (g) => {
+    setGifts(prev=>prev.map(x=>x.id===g.id?{...x,thankyou:!g.thankyou}:x));
+    api.save("Gifts", g._id, { ThankYou:!g.thankyou });
   };
 
-  const del = async (g) => {
-    setGifts(gifts.filter(x=>x.id!==g.id));
-    if(g._id){try{await api.del("Gifts",g._id);}catch(e){}}
-  };
+  const del = (g) => removeRecord(api, "Gifts", g, `the gift from ${g.giverLabel||"—"}`, setGifts);
 
   const total = gifts.reduce((s,g)=>s+Number(g.amount||0),0);
   const done = gifts.filter(g=>g.thankyou).length;
@@ -1240,16 +1109,13 @@ function RunOfShowTab({ runOfShow, setRunOfShow, api }) {
     const order=items.length;
     try {
       const rec=await api.create("RunOfShow",{LID:lid,EventID:activeEvent,Time:form.time,Item:form.item,Notes:form.notes,Order:order});
-      setRunOfShow([...runOfShow,{_id:rec.id,id:lid,eventId:activeEvent,time:form.time,item:form.item,notes:form.notes,order}]);
+      setRunOfShow(prev=>[...prev,{_id:rec.id,id:lid,eventId:activeEvent,time:form.time,item:form.item,notes:form.notes,order}]);
       setForm({time:"",item:"",notes:""});
     } catch(e){alert("Error: "+e.message);}
     setSaving(false);
   };
 
-  const del = async (r) => {
-    setRunOfShow(runOfShow.filter(x=>x.id!==r.id));
-    if(r._id){try{await api.del("RunOfShow",r._id);}catch(e){}}
-  };
+  const del = (r) => removeRecord(api, "RunOfShow", r, r.item, setRunOfShow);
 
   return (
     <div>
@@ -1313,13 +1179,9 @@ function BarMitzvahTab({ aliyot, setAliyot, torah, setTorah, api }) {
     { key:"notes", label:"General Notes" },
   ];
 
-  const updateTorah = async (key, value) => {
-    const existing = torah[key];
-    setTorah({ ...torah, [key]: { ...(existing||{}), value } });
-    try {
-      if (existing?._id) await api.update("TorahInfo", existing._id, { Key:key, Value:value });
-      else { const rec=await api.create("TorahInfo",{Key:key,Value:value}); setTorah(prev=>({...prev,[key]:{_id:rec.id,value}})); }
-    } catch(e){console.error(e);}
+  const updateTorah = (key, value) => {
+    setTorah(prev=>({ ...prev, [key]:{ value } }));
+    api.saveKeyed("TorahInfo", key, { Value:value });
   };
 
   const saveAliyah = async () => {
@@ -1330,20 +1192,18 @@ function BarMitzvahTab({ aliyot, setAliyot, torah, setTorah, api }) {
       if (editAliyahId) {
         const a=aliyot.find(x=>x.id===editAliyahId);
         if(a?._id) await api.update("Aliyot",a._id,fields);
-        setAliyot(aliyot.map(x=>x.id===editAliyahId?{...x,...aliyahForm}:x).sort((a,b)=>a.order-b.order));
+        setAliyot(prev=>prev.map(x=>x.id===editAliyahId?{...x,...aliyahForm}:x).sort((a,b)=>a.order-b.order));
       } else {
         const lid=uid();
         const rec=await api.create("Aliyot",{...fields,LID:lid});
-        setAliyot([...aliyot,{...aliyahForm,_id:rec.id,id:lid}].sort((a,b)=>Number(a.order)-Number(b.order)));
+        setAliyot(prev=>[...prev,{...aliyahForm,_id:rec.id,id:lid}].sort((a,b)=>Number(a.order)-Number(b.order)));
       }
-    } catch(e){alert("Error: "+e.message);}
-    setSaving(false); setAliyahForm(emptyA()); setShowAliyahForm(false); setEditAliyahId(null);
+      setAliyahForm(emptyA()); setShowAliyahForm(false); setEditAliyahId(null);
+    } catch(e) { alert("Not saved: "+e.message+"\n\nYour entries are still in the form."); }
+    setSaving(false);
   };
 
-  const delAliyah = async (a) => {
-    setAliyot(aliyot.filter(x=>x.id!==a.id));
-    if(a._id){try{await api.del("Aliyot",a._id);}catch(e){}}
-  };
+  const delAliyah = (a) => removeRecord(api, "Aliyot", a, a.name, setAliyot);
 
   return (
     <div>
@@ -1426,21 +1286,18 @@ function TimelineTab({ tasks, setTasks, api }) {
     const order=tasks.length;
     try {
       const rec=await api.create("Tasks",{LID:lid,Task:newTask,Due:newDue,Done:false,Order:order});
-      setTasks([...tasks,{_id:rec.id,id:lid,task:newTask,due:newDue,done:false,order}]);
+      setTasks(prev=>[...prev,{_id:rec.id,id:lid,task:newTask,due:newDue,done:false,order}]);
       setNewTask(""); setNewDue("");
     } catch(e){alert("Error: "+e.message);}
     setSaving(false);
   };
 
-  const toggle = async (t) => {
-    setTasks(tasks.map(x=>x.id===t.id?{...x,done:!x.done}:x));
-    if(t._id){try{await api.update("Tasks",t._id,{Done:!t.done});}catch(e){}}
+  const toggle = (t) => {
+    setTasks(prev=>prev.map(x=>x.id===t.id?{...x,done:!t.done}:x));
+    api.save("Tasks", t._id, { Done:!t.done });
   };
 
-  const del = async (t) => {
-    setTasks(tasks.filter(x=>x.id!==t.id));
-    if(t._id){try{await api.del("Tasks",t._id);}catch(e){}}
-  };
+  const del = (t) => removeRecord(api, "Tasks", t, t.task, setTasks);
 
   const pending = tasks.filter(t=>!t.done);
   const done = tasks.filter(t=>t.done);
@@ -1488,10 +1345,14 @@ function TimelineTab({ tasks, setTasks, api }) {
 // MAIN APP
 // ─────────────────────────────────────────────────────────────────────────────
 export default function App() {
-  const [connected, setConnected] = useState(false);
-  const [api, setApi] = useState(null);
+  const [phase, setPhase] = useState("loading"); // loading | error | ready
+  const [signedOut, setSignedOut] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [sync, setSync] = useState({ pending:0, failed:0, error:"", waiting:false });
+  const apiRef = useRef(null);
+  if (!apiRef.current) apiRef.current = new Api({ onStatus:setSync, onSignedOut:()=>setSignedOut(true) });
+  const api = apiRef.current;
   const [tab, setTab] = useState(0);
-  const [loading, setLoading] = useState(false);
 
   const [families, setFamilies] = useState([]);
   const [expenses, setExpenses] = useState([]);
@@ -1501,35 +1362,48 @@ export default function App() {
   const [runOfShow, setRunOfShow] = useState([]);
   const [aliyot, setAliyot] = useState([]);
   const [tasks, setTasks] = useState([]);
-  const [hotels, setHotels] = useState([]);
   const [torah, setTorah] = useState({});
 
-
-  const TOKEN = "patskN9mAKjHL6s7w.c069df3bf92bfb0cb196c0e4a997c4ad41c53becda0f821cb67b693fc3f2ce2c";
-  const BASE_ID = "appwKdOAuyH3bpsXN";
-
-  useEffect(() => { handleConnect(TOKEN, BASE_ID); }, []);
-
-  const handleConnect = async (token, baseId) => {
-    const a = new AT(token, baseId);
-    setApi(a);
-    setLoading(true);
+  const load = async () => {
+    setPhase("loading"); setLoadError("");
     try {
-      const data = await loadAll(a);
+      const data = await loadAll(api);
       setFamilies(data.families); setExpenses(data.expenses);
       setCateringPrices(data.cateringPrices); setVendors(data.vendors);
       setGifts(data.gifts); setRunOfShow(data.runOfShow);
-      setAliyot(data.aliyot); setTasks(data.tasks);
-      setHotels(data.hotels); setTorah(data.torah);
-      setConnected(true);
-    } catch(e) {
-      alert("Error loading data: "+e.message);
-      localStorage.removeItem("bm_token"); localStorage.removeItem("bm_baseId");
-    }
-    setLoading(false);
+      setAliyot(data.aliyot); setTasks(data.tasks); setTorah(data.torah);
+      setPhase("ready");
+    } catch(e) { setLoadError(e.message); setPhase("error"); }
   };
 
-  if (!connected || loading) return (<div style={{ minHeight:"100vh", display:"flex", alignItems:"center", justifyContent:"center", background:"#f7f5f0", fontFamily:"serif", color:"#1a2744", fontSize:22, flexDirection:"column", gap:16 }}><div style={{fontSize:48}}>✡️</div><div>Loading your planner2026</div></div>);
+  useEffect(() => {
+    // Older versions could leave a copy of the Airtable token in the browser.
+    try { localStorage.removeItem("bm_token"); localStorage.removeItem("bm_baseId"); } catch(e) {}
+    load();
+    const warn = (e) => { if (api.hasUnsaved()) { e.preventDefault(); e.returnValue = ""; } };
+    const hide = () => { if (document.visibilityState==="hidden") api.flushAll(); };
+    window.addEventListener("beforeunload", warn);
+    document.addEventListener("visibilitychange", hide);
+    return () => { window.removeEventListener("beforeunload", warn); document.removeEventListener("visibilitychange", hide); };
+  }, []);
+
+  const onSignedIn = () => { setSignedOut(false); if (phase==="ready") api.flushAll(); else load(); };
+  const discard = () => {
+    if (!window.confirm("Throw away the changes that didn't save and reload?")) return;
+    api.dirty.clear(); window.location.reload();
+  };
+
+  if (phase!=="ready") return (
+    <div style={{ minHeight:"100vh", display:"flex", alignItems:"center", justifyContent:"center", textAlign:"center", padding:20, background:"#f7f5f0", fontFamily:F, color:NAVY, fontSize:22, flexDirection:"column", gap:16 }}>
+      {signedOut && <Login onDone={onSignedIn} />}
+      <div style={{ fontSize:48 }}>✡️</div>
+      {phase==="loading" ? <div>Loading your planner…{sync.waiting && <div style={{ fontSize:15, marginTop:8 }}>Airtable is busy. Trying again in about 30 seconds.</div>}</div> : <>
+        <div>Couldn't load your planner</div>
+        <div style={{ fontFamily:FB, fontSize:14, color:"#6b7280" }}>{loadError}</div>
+        <button onClick={load} style={btn("primary")}>Try again</button>
+      </>}
+    </div>
+  );
 
   const pages = [
     <Dashboard families={families} expenses={expenses} cateringPrices={cateringPrices} tasks={tasks} gifts={gifts} />,
@@ -1577,6 +1451,8 @@ export default function App() {
       <div style={{ maxWidth:980, margin:"0 auto", padding:"28px 18px" }}>
         {pages[tab]}
       </div>
+      <SaveStatus sync={sync} onRetry={()=>api.flushAll()} onDiscard={discard} />
+      {signedOut && <Login overlay onDone={onSignedIn} />}
     </div>
   );
 }
