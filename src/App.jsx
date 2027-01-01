@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { Api, login } from "./api";
+import { parseAddress, mailingProblems, suggestFix, oneLine, toCsv } from "./address";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CONSTANTS
@@ -14,7 +15,7 @@ const MEAL_OPTIONS = ["Chicken", "Fish", "Vegetarian", "Kids Meal"];
 const BAR_MITZVAH_DAY = [2027, 10, 6]; // months count from 0, so 10 = November
 const ACCOMMODATION_OPTIONS = ["Not needed (local)", "Hotel – arranged", "Hotel – self arranged", "Staying with family", "Other"];
 const EXPENSE_CATEGORIES = ["Venue", "Catering", "Music / DJ", "Photography", "Flowers / Decor", "Invitations", "Clothing", "Rabbi / Cantor", "Transportation", "Hotel / Accommodation", "Other"];
-const TABS = ["Dashboard", "Families & Guests", "Seating", "Costs", "Vendors", "Gifts", "Run of Show", "Bar Mitzvah", "Timeline"];
+const TABS = ["Dashboard", "Families & Guests", "Mailing", "Seating", "Costs", "Vendors", "Gifts", "Run of Show", "Bar Mitzvah", "Timeline"];
 const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2,7)}`;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -61,7 +62,8 @@ async function loadAll(api) {
 
   const families = famRecs.map(r=>({
     _id:r.id, id:r.fields.LID||r.id,
-    name:r.fields.Name||"", address:r.fields.Address||"", city:r.fields.City||"",
+    name:r.fields.Name||"", address:r.fields.Address||"", address2:r.fields.Address2||"", city:r.fields.City||"",
+    state:r.fields.State||"", zip:r.fields.Zip||"", country:r.fields.Country||"", mailingName:r.fields.MailingName||"",
     table:r.fields.Table||"", accommodation:r.fields.Accommodation||"",
     accomNotes:r.fields.AccomNotes||"", notes:r.fields.Notes||"",
     saveTheDateSent:!!r.fields.SaveTheDateSent, inviteSent:!!r.fields.InviteSent,
@@ -247,6 +249,43 @@ function Dashboard({ families, expenses, cateringPrices, tasks, gifts }) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// ADDRESS EDITOR (shared by the family form and the Mailing tab)
+// ─────────────────────────────────────────────────────────────────────────────
+const addressFields = (f) => ({ Address:f.address||"", Address2:f.address2||"", City:f.city||"", State:f.state||"", Zip:f.zip||"", Country:f.country||"" });
+
+function AddressEditor({ value, onChange }) {
+  const [paste, setPaste] = useState("");
+  const [note, setNote] = useState(null);
+  const fill = (text) => {
+    setPaste(text);
+    if (!text.trim()) { setNote(null); return; }
+    const { note:problem, mailingName, ...parts } = parseAddress(text);
+    // A name found above the street only fills an empty envelope name.
+    onChange({ ...parts, ...(mailingName && !(value.mailingName||"").trim() ? { mailingName } : {}) });
+    setNote(problem ? { bad:true, text:problem } : { text:"Filled in below. Please give it a quick look." });
+  };
+  const box = (key, label, props={}) => (
+    <div><div style={lS}>{label}</div><input aria-label={label} value={value[key]||""} onChange={e=>onChange({ [key]:e.target.value })} style={iS()} {...props} /></div>
+  );
+  return (
+    <div style={{ background:"#f9faf8", border:`1px solid ${BORDER}`, borderRadius:12, padding:14 }}>
+      <div style={lS}>Paste full address</div>
+      <textarea aria-label="Paste full address" rows={2} value={paste} onChange={e=>fill(e.target.value)} placeholder="e.g. 12 Oak Dr, Apt 4, Dover, DE 19901" style={{ ...iS(), resize:"vertical" }} />
+      {note && <div role="status" style={{ fontSize:12, fontFamily:FB, marginTop:4, color:note.bad?"#b45309":"#16a34a" }}>{note.text}</div>}
+      <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))", gap:10, marginTop:12 }}>
+        {box("mailingName","Name on envelope",{ placeholder:"e.g. The Cohen Family" })}
+        {box("address","Street")}
+        {box("address2","Apt / Unit")}
+        {box("city","City")}
+        {box("state","State")}
+        {box("zip","ZIP")}
+        {box("country","Country",{ placeholder:"Blank = USA" })}
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // FAMILIES TAB
 // ─────────────────────────────────────────────────────────────────────────────
 function FamiliesTab({ families, setFamilies, api }) {
@@ -260,7 +299,7 @@ function FamiliesTab({ families, setFamilies, api }) {
   const [saving, setSaving] = useState(false);
 
   function emptyFam() {
-    return { name:"", address:"", city:"", table:"", accommodation:"", accomNotes:"", notes:"",
+    return { name:"", mailingName:"", address:"", address2:"", city:"", state:"", zip:"", country:"", table:"", accommodation:"", accomNotes:"", notes:"",
       saveTheDateSent:false, inviteSent:false, hotel:"", roomNumber:"", checkIn:"", checkOut:"",
       needsRide:false, rideFrom:"", rideTo:"",
       invited:{ friday:false, service:true, party:true, brunch:false },
@@ -269,7 +308,7 @@ function FamiliesTab({ families, setFamilies, api }) {
   }
 
   const famToFields = (f) => ({
-    Name:f.name, Address:f.address, City:f.city, Table:f.table,
+    Name:f.name, ...addressFields(f), MailingName:f.mailingName||"", Table:f.table,
     Accommodation:f.accommodation, AccomNotes:f.accomNotes, Notes:f.notes,
     SaveTheDateSent:!!f.saveTheDateSent, InviteSent:!!f.inviteSent,
     Hotel:f.hotel, RoomNumber:f.roomNumber, CheckIn:f.checkIn, CheckOut:f.checkOut,
@@ -399,8 +438,7 @@ function FamiliesTab({ families, setFamilies, api }) {
           <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, marginBottom:16 }}>
             <div><div style={lS}>Family Name *</div><input value={form.name} onChange={e=>setForm({...form,name:e.target.value})} style={iS()} /></div>
             <div><div style={lS}>Table</div><input value={form.table} onChange={e=>setForm({...form,table:e.target.value})} style={iS()} /></div>
-            <div><div style={lS}>Street Address</div><input value={form.address} onChange={e=>setForm({...form,address:e.target.value})} style={iS()} /></div>
-            <div><div style={lS}>City / Country</div><input value={form.city} onChange={e=>setForm({...form,city:e.target.value})} style={iS()} /></div>
+            <div style={{ gridColumn:"1 / -1" }}><AddressEditor value={form} onChange={patch=>setForm(prev=>({...prev,...patch}))} /></div>
             <div><div style={lS}>Accommodation</div>
               <select value={form.accommodation} onChange={e=>setForm({...form,accommodation:e.target.value})} style={iS()}>
                 <option value="">Select…</option>
@@ -507,7 +545,7 @@ function FamiliesTab({ families, setFamilies, api }) {
                       {members.length} member{members.length!==1?"s":""}
                       {` · ${members.filter(m=>m.type==="adult").length}A ${members.filter(m=>m.type==="child").length}K`}
                       {fam.table?` · Table ${fam.table}`:""}
-                      {fam.city?` · ${fam.city}`:""}
+                      {fam.city?` · ${fam.city}${fam.state?`, ${fam.state}`:""}`:""}
                       {members.length>0?` · ${mealsDone}/${members.length} meals`:""}
                     </div>
                   </div>
@@ -539,7 +577,7 @@ function FamiliesTab({ families, setFamilies, api }) {
                 <div style={{ borderTop:`1px solid ${BORDER}`, background:"#fafaf9" }}>
                   {/* Detail grid */}
                   <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))", gap:16, padding:"16px 18px", borderBottom:`1px solid ${BORDER}` }}>
-                    <div><div style={lS}>📍 Address</div><div style={{ fontSize:13, color:"#374151", fontFamily:FB }}>{fam.address||"—"}{fam.city?`, ${fam.city}`:""}</div></div>
+                    <div><div style={lS}>📍 Address</div><div style={{ fontSize:13, color:"#374151", fontFamily:FB }}>{oneLine(fam)||"—"}</div></div>
                     <div><div style={lS}>🪑 Table</div><div style={{ fontSize:13, color:"#374151", fontFamily:FB }}>{fam.table||"Not assigned"}</div></div>
                     <div><div style={lS}>🏨 Accommodation</div><div style={{ fontSize:13, color:"#374151", fontFamily:FB }}>{fam.accommodation||"Not specified"}</div>{fam.accomNotes&&<div style={{ fontSize:12, color:"#6b7280", fontFamily:FB }}>{fam.accomNotes}</div>}</div>
                     {(fam.hotel||fam.roomNumber) && <div><div style={lS}>🛏 Hotel Details</div><div style={{ fontSize:13, color:"#374151", fontFamily:FB }}>{fam.hotel}{fam.roomNumber?` · Room ${fam.roomNumber}`:""}</div>{(fam.checkIn||fam.checkOut)&&<div style={{ fontSize:12, color:"#6b7280", fontFamily:FB }}>{fam.checkIn} → {fam.checkOut}</div>}</div>}
@@ -631,6 +669,157 @@ function FamiliesTab({ families, setFamilies, api }) {
             </div>
           );
         })}
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MAILING TAB
+// ─────────────────────────────────────────────────────────────────────────────
+const MAILINGS = {
+  std:    { label:"Save-the-dates", flag:"saveTheDateSent", column:"SaveTheDateSent", file:"save-the-dates" },
+  invite: { label:"Invitations",    flag:"inviteSent",      column:"InviteSent",      file:"invitations" },
+};
+
+function MailingTab({ families, setFamilies, api }) {
+  const [kind, setKind] = useState("std");
+  const [includeSent, setIncludeSent] = useState(false);
+  const [details, setDetails] = useState(false);
+  const [skipped, setSkipped] = useState({});
+  const [editing, setEditing] = useState(null); // { id, ...address parts }
+  const [saving, setSaving] = useState(false);
+  const [exported, setExported] = useState(null); // { kind, ids }
+  const m = MAILINGS[kind];
+
+  const invited = families.filter(f=>EVENTS.some(e=>(f.invited||{})[e.id]));
+  const list = invited.filter(f=>includeSent||!f[m.flag]).sort((a,b)=>a.name.localeCompare(b.name));
+  const needsFix = list.filter(f=>mailingProblems(f).length);
+  const ready = list.filter(f=>!mailingProblems(f).length);
+  const chosen = ready.filter(f=>!skipped[f.id]);
+  const noEnvelopeName = chosen.filter(f=>!(f.mailingName||"").trim());
+  const fixes = needsFix.map(f=>({ f, fix:suggestFix(f) })).filter(x=>x.fix);
+
+  const patch = (id, parts) => setFamilies(prev=>prev.map(f=>f.id===id?{...f,...parts}:f));
+  const applyFix = ({ f, fix }) => { patch(f.id, fix); api.save("Families", f._id, addressFields(fix)); };
+  const setEnvelope = (f, v) => { patch(f.id, { mailingName:v }); api.save("Families", f._id, { MailingName:v }); };
+
+  const saveEdit = async () => {
+    const { id, _id, ...parts } = editing;
+    setSaving(true);
+    try {
+      await api.update("Families", _id, { ...addressFields(parts), MailingName:parts.mailingName||"" });
+      patch(id, parts); setEditing(null);
+    } catch(e) { alert("Not saved: "+e.message+"\n\nYour entries are still in the form."); }
+    setSaving(false);
+  };
+
+  const download = () => {
+    const header = ["Name","Address Line 1","Address Line 2","City","State","Zip","Country", ...(details?["Guests","Guest Count",...EVENTS.map(e=>e.name)]:[])];
+    const rows = chosen.map(f=>[
+      (f.mailingName||"").trim()||f.name, f.address.trim(), (f.address2||"").trim(), f.city.trim(), (f.state||"").trim().toUpperCase(), (f.zip||"").trim(), (f.country||"").trim()||"USA",
+      ...(details?[(f.members||[]).map(x=>x.name).join(", "),(f.members||[]).length,...EVENTS.map(e=>f.invited[e.id]?"Yes":"No")]:[]),
+    ]);
+    const url = URL.createObjectURL(new Blob([toCsv([header,...rows])], { type:"text/csv;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = `${m.file}-mailing-list.csv`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 10000);
+    setExported({ kind, ids:chosen.map(f=>f.id) });
+  };
+
+  const markSent = () => {
+    const batch = families.filter(f=>exported.ids.includes(f.id)&&!f[m.flag]);
+    if (!window.confirm(`Mark ${m.label.toLowerCase()} as sent for ${batch.length} famil${batch.length===1?"y":"ies"}?`)) return;
+    batch.forEach(f=>{ patch(f.id, { [m.flag]:true }); api.save("Families", f._id, { [m.column]:true }); });
+    setExported(null);
+  };
+
+  const check = (checked, onChange, label) => (
+    <label style={{ display:"flex", alignItems:"center", gap:7, fontSize:13, fontFamily:FB, color:NAVY, cursor:"pointer" }}><input type="checkbox" checked={checked} onChange={e=>onChange(e.target.checked)} />{label}</label>
+  );
+  const edit = (f) => setEditing({ id:f.id, _id:f._id, mailingName:f.mailingName, address:f.address, address2:f.address2, city:f.city, state:f.state, zip:f.zip, country:f.country });
+  const editor = editing && (
+    <div style={{ marginTop:10 }}>
+      <AddressEditor value={editing} onChange={p=>setEditing(prev=>({...prev,...p}))} />
+      <div style={{ display:"flex", gap:8, marginTop:10 }}>
+        <button onClick={saveEdit} disabled={saving} style={btn("primary",{ opacity:saving?.7:1 })}>{saving?"Saving…":"Save address"}</button>
+        <button onClick={()=>setEditing(null)} disabled={saving} style={btn("ghost")}>Cancel</button>
+      </div>
+    </div>
+  );
+  const row = { padding:"12px 0", borderBottom:`1px solid ${BORDER}`, fontFamily:FB, fontSize:13 };
+  const title = { fontFamily:F, fontWeight:600, color:NAVY, fontSize:18 };
+
+  return (
+    <div>
+      <div style={{ ...card(), marginBottom:16 }}>
+        <div style={{ display:"flex", gap:8, flexWrap:"wrap", marginBottom:14 }}>
+          {Object.entries(MAILINGS).map(([k,v])=>(
+            <button key={k} aria-pressed={kind===k} onClick={()=>{setKind(k);setExported(null);}} style={btn(kind===k?"primary":"ghost")}>{v.label}</button>
+          ))}
+        </div>
+        <div style={{ display:"flex", gap:18, flexWrap:"wrap", marginBottom:16 }}>
+          {check(includeSent,setIncludeSent,"Include families already marked as sent")}
+          {check(details,setDetails,"Add guest names and events to the file")}
+        </div>
+        <button onClick={download} disabled={!chosen.length} style={btn("gold",{ background:"#8a6d1f", opacity:chosen.length?1:.5 })}>Download CSV ({chosen.length} famil{chosen.length===1?"y":"ies"})</button>
+        {needsFix.length>0 && <div style={{ fontSize:13, fontFamily:FB, color:"#b45309", marginTop:10 }}>{needsFix.length} famil{needsFix.length===1?"y is":"ies are"} left out of the file until the address is complete.</div>}
+        {noEnvelopeName.length>0 && <div style={{ fontSize:13, fontFamily:FB, color:"#b45309", marginTop:6 }}>{noEnvelopeName.length} {noEnvelopeName.length===1?"has":"have"} no envelope name, so "{noEnvelopeName[0].name}" would be printed as is.</div>}
+        {invited.length<families.length && <div style={{ fontSize:13, fontFamily:FB, color:"#6b7280", marginTop:6 }}>{families.length-invited.length} not shown because they aren't invited to any event.</div>}
+        {exported && exported.kind===kind && (
+          <div role="status" style={{ marginTop:14, padding:"12px 14px", background:"#f0fdf4", border:"1px solid #bbf7d0", borderRadius:10, fontFamily:FB, fontSize:13, color:"#166534" }}>
+            File downloaded. Upload it as is: opening and re-saving it in Excel can remove the 0 at the start of some ZIP codes.
+            <div style={{ marginTop:8 }}><button onClick={markSent} style={btn("ghost",{ padding:"6px 14px" })}>Once they're mailed, mark these {exported.ids.length} as sent</button></div>
+          </div>
+        )}
+      </div>
+
+      {needsFix.length>0 && (
+        <div style={{ ...card(), marginBottom:16 }}>
+          <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", flexWrap:"wrap", gap:8 }}>
+            <div style={title}>Needs an address ({needsFix.length})</div>
+            {fixes.length>1 && <button onClick={()=>fixes.forEach(applyFix)} style={btn("ghost")}>Use all {fixes.length} suggestions</button>}
+          </div>
+          {needsFix.map(f=>{ const fix=fixes.find(x=>x.f===f); return (
+            <div key={f.id} style={row}>
+              <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:10, flexWrap:"wrap" }}>
+                <div>
+                  <div style={{ fontWeight:600, color:NAVY }}>{f.name}</div>
+                  <div style={{ color:"#6b7280" }}>{oneLine(f)||"No address yet"}</div>
+                  {fix ? <div style={{ color:"#166534", marginTop:2 }}>Suggested: {fix.fix.address} | {fix.fix.address2?`${fix.fix.address2} | `:""}{fix.fix.city} | {fix.fix.state} | {fix.fix.zip}{fix.fix.country?` | ${fix.fix.country}`:""}</div>
+                       : <div style={{ color:"#b45309", marginTop:2 }}>Missing: {mailingProblems(f).join(", ")}</div>}
+                </div>
+                {editing?.id!==f.id && <div style={{ display:"flex", gap:8 }}>
+                  {fix && <button onClick={()=>applyFix(fix)} style={btn("primary",{ padding:"6px 14px" })}>Use this</button>}
+                  <button onClick={()=>edit(f)} style={btn("ghost",{ padding:"6px 14px" })}>{f.address?"Edit":"Add address"}</button>
+                </div>}
+              </div>
+              {editing?.id===f.id && editor}
+            </div>
+          ); })}
+        </div>
+      )}
+
+      <div style={card()}>
+        <div style={title}>Ready to mail ({ready.length})</div>
+        {ready.length===0 && <div style={{ color:"#6b7280", fontFamily:FB, fontSize:13, marginTop:8 }}>{list.length?"Complete the addresses above and they'll move here.":`No ${m.label.toLowerCase()} left to send.`}</div>}
+        {ready.map(f=>(
+          <div key={f.id} style={row}>
+            <div style={{ display:"flex", alignItems:"center", gap:12, flexWrap:"wrap" }}>
+              <input type="checkbox" aria-label={`Include ${f.name}`} checked={!skipped[f.id]} onChange={e=>setSkipped(prev=>({...prev,[f.id]:!e.target.checked}))} />
+              <div style={{ flex:"1 1 200px" }}>
+                <div style={{ fontWeight:600, color:NAVY }}>{f.name}{f[m.flag]?" · already sent":""}</div>
+                <div style={{ color:"#6b7280" }}>{oneLine(f)}</div>
+              </div>
+              {editing?.id!==f.id && <>
+                <input aria-label={`Name on envelope for ${f.name}`} placeholder="Name on envelope" value={f.mailingName||""} onChange={e=>setEnvelope(f,e.target.value)} style={iS({ flex:"1 1 180px", width:"auto" })} />
+                <button onClick={()=>edit(f)} style={btn("ghost",{ padding:"6px 14px" })}>Edit</button>
+              </>}
+            </div>
+            {editing?.id===f.id && editor}
+          </div>
+        ))}
       </div>
     </div>
   );
@@ -1408,6 +1597,7 @@ export default function App() {
   const pages = [
     <Dashboard families={families} expenses={expenses} cateringPrices={cateringPrices} tasks={tasks} gifts={gifts} />,
     <FamiliesTab families={families} setFamilies={setFamilies} api={api} />,
+    <MailingTab families={families} setFamilies={setFamilies} api={api} />,
     <SeatingTab families={families} />,
     <CostsTab families={families} expenses={expenses} setExpenses={setExpenses} cateringPrices={cateringPrices} setCateringPrices={setCateringPrices} api={api} />,
     <VendorsTab vendors={vendors} setVendors={setVendors} api={api} />,
